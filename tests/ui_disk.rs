@@ -6,10 +6,11 @@ mod common;
 use std::path::PathBuf;
 
 use common::{Harness, PROJECT, SRC, drifted};
-use ratatui::crossterm::event::KeyCode;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use restoric::app::{Action, DiffMode, Effect, View};
 use restoric::index::Version;
 use restoric::index::timeline::Filter;
+use restoric::worker::{Request, handle};
 
 /// `L` from the newest change point goes to the newest snapshot, then on
 /// to disk.
@@ -439,4 +440,85 @@ fn on_disk_folder_missing() {
     let s = h.screen(100, 34);
     assert!(s.contains("not on disk"), "{s}");
     assert!(!s.contains("not in this snapshot"), "{s}");
+}
+
+/// Rows show before the folders under them are counted, marked `…`; leaving
+/// stops the counting.
+#[test]
+fn on_disk_counting() {
+    let mut h = Harness::with(&drifted(), SRC);
+    h.keys("L");
+    let is_disk = |r: &Request| matches!(r, Request::DiskListing { .. });
+    h.app
+        .key(KeyEvent::new(KeyCode::Char('L'), KeyModifiers::NONE));
+    let mut held = h.pump_holding(is_disk);
+    let first = held.remove(0);
+    let mut out = Vec::new();
+    handle(&h.ctx, first, &mut |r| out.push(r));
+    h.app.apply(out.remove(0));
+    let s = h.screen(100, 34);
+    insta::assert_snapshot!(s);
+    for r in out {
+        h.app.apply(r);
+    }
+    h.pump();
+    assert!(h.screen(100, 34).contains("on disk  +2~1−1"));
+}
+
+/// On disk at `src`, the walk held back: its responses, in order.
+fn held_walk(h: &mut Harness) -> Vec<restoric::worker::Response> {
+    h.keys("L");
+    h.app
+        .key(KeyEvent::new(KeyCode::Char('L'), KeyModifiers::NONE));
+    let held = h.pump_holding(|r| matches!(r, Request::DiskListing { .. }));
+    let mut out = Vec::new();
+    handle(&h.ctx, held.into_iter().next().unwrap(), &mut |r| {
+        out.push(r)
+    });
+    out
+}
+
+/// Leaving disk mid-count asks for the folder's `on disk` counts anew.
+#[test]
+fn on_disk_left_while_counting() {
+    let mut h = Harness::with(&drifted(), SRC);
+    let mut out = held_walk(&mut h);
+    h.app.apply(out.remove(0));
+    h.keys("H");
+    assert!(h.app.live.contains_key(&PathBuf::from(SRC)));
+}
+
+/// A listing from a walk already stopped is dropped, so coming back reads
+/// the folder again.
+#[test]
+fn on_disk_stale_listing() {
+    let mut h = Harness::with(&drifted(), SRC);
+    let mut out = held_walk(&mut h);
+    h.keys("H");
+    h.app.apply(out.remove(0));
+    h.act(Action::GoDisk);
+    let key = (Version::Disk, None, PathBuf::from(SRC));
+    let entries = h.app.listings[&key].clone().unwrap();
+    assert!(
+        entries
+            .iter()
+            .all(|e| !matches!(e.delta, restoric::index::listing::Delta::Counting { .. }))
+    );
+}
+
+/// With `zc`, a folder found unchanged leaves; a visual anchor on it ends
+/// visual mode.
+#[test]
+fn on_disk_counted_hides_anchor() {
+    let mut h = Harness::with(&drifted(), SRC);
+    let mut out = held_walk(&mut h);
+    h.app.apply(out.remove(0));
+    h.select("api").keys("zcvj");
+    assert!(h.app.visual.is_some());
+    for r in out {
+        h.app.apply(r);
+    }
+    assert_eq!(h.app.visual, None);
+    let row = h.app.rows()[h.app.sel];
+    assert_eq!(h.app.entry(row).unwrap().node.name, "models");
 }
