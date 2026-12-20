@@ -108,6 +108,7 @@ fn indexing() {
         TimeZone::UTC,
         None,
     );
+    app.now = Some("2026-11-10T12:00:00Z".parse().unwrap());
     let area = Rect::new(0, 0, 100, 12);
     let mut buf = Buffer::empty(area);
     ui::draw(&mut app, &mut buf, area, &Theme::new(false));
