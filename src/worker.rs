@@ -8,7 +8,7 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
@@ -259,6 +259,8 @@ pub enum Response {
         folder: PathBuf,
         walk: Cancel,
         counts: Vec<(OsString, Counts)>,
+        /// Items read so far under folders still being counted.
+        counting: Vec<(OsString, u64)>,
     },
     /// Counting an `on disk` listing failed; an `Error` follows.
     DiskFailed {
@@ -434,50 +436,18 @@ pub fn handle(ctx: &Ctx, req: Request, send: &mut dyn FnMut(Response)) {
                 });
                 let total = match listed {
                     Some((entries, prev)) => {
-                        let stop = || cancel.cancelled();
-                        let mut total = Counts::default();
-                        let mut batch = Vec::new();
-                        let mut last = Instant::now();
-                        for e in &entries {
-                            let c = match index.disk_counts(disk, &prev, &folder, e, &stop) {
-                                Ok(c) => c,
-                                Err(err) => {
-                                    send(Response::DiskFailed {
-                                        base: id,
-                                        folder,
-                                        walk: cancel,
-                                    });
-                                    return Err(err);
-                                }
-                            };
-                            if stop() {
-                                return Ok(());
-                            }
-                            total += c;
-                            if matches!(e.delta, Delta::Counting { .. }) {
-                                batch.push((e.node.name.clone(), c));
-                            }
-                            // Batched, so a folder of many folders doesn't
-                            // flood the UI thread.
-                            if !batch.is_empty() && last.elapsed() >= Duration::from_millis(50) {
-                                send(Response::DiskCounts {
+                        match count_rows(ctx, &prev, &folder, &entries, id, &cancel, send) {
+                            Ok(Some(total)) => total,
+                            Ok(None) => return Ok(()),
+                            Err(err) => {
+                                send(Response::DiskFailed {
                                     base: id,
-                                    folder: folder.clone(),
-                                    walk: cancel.clone(),
-                                    counts: std::mem::take(&mut batch),
+                                    folder,
+                                    walk: cancel,
                                 });
-                                last = Instant::now();
+                                return Err(err);
                             }
                         }
-                        if !batch.is_empty() {
-                            send(Response::DiskCounts {
-                                base: id,
-                                folder: folder.clone(),
-                                walk: cancel.clone(),
-                                counts: batch,
-                            });
-                        }
-                        total
                     }
                     None => match set.last() {
                         Some(s) if base.is_none() => index.live(disk, s, &folder)?,
@@ -710,6 +680,109 @@ pub fn handle(ctx: &Ctx, req: Request, send: &mut dyn FnMut(Response)) {
         tracing::warn!("worker: {e:#}");
         send(Response::Error(format!("{e:#}")));
     }
+}
+
+/// Folders of a listing counted at once.
+const COUNTERS: usize = 4;
+
+/// Counts the rows of an `on disk` listing, a few at a time so one big
+/// folder doesn't hold up the rest. About every 50ms it sends the rows
+/// counted since (only `Counting` ones) and how far the others have got.
+/// `None` when stopped.
+fn count_rows(
+    ctx: &Ctx,
+    prev: &crate::repo::Tree,
+    folder: &std::path::Path,
+    entries: &[Entry],
+    base: Option<SnapshotId>,
+    cancel: &Cancel,
+    send: &mut dyn FnMut(Response),
+) -> anyhow::Result<Option<Counts>> {
+    let failed = AtomicBool::new(false);
+    let stop = || cancel.cancelled() || failed.load(Ordering::Relaxed);
+    let next = AtomicUsize::new(0);
+    let seen: Vec<AtomicU64> = entries.iter().map(|_| AtomicU64::new(0)).collect();
+    let (tx, rx) = crossbeam_channel::unbounded();
+    std::thread::scope(|s| {
+        for _ in 0..COUNTERS.min(entries.len()) {
+            let tx = tx.clone();
+            let (next, seen, stop, failed) = (&next, &seen, &stop, &failed);
+            s.spawn(move || {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= entries.len() || stop() {
+                        return;
+                    }
+                    let r = ctx.index.disk_counts(
+                        ctx.disk.as_ref(),
+                        prev,
+                        folder,
+                        &entries[i],
+                        stop,
+                        &seen[i],
+                    );
+                    if r.is_err() {
+                        failed.store(true, Ordering::Relaxed);
+                    }
+                    let _ = tx.send((i, r));
+                }
+            });
+        }
+        drop(tx);
+        let mut total = Counts::default();
+        let mut done = vec![false; entries.len()];
+        let mut batch = Vec::new();
+        let mut err = None;
+        let tick = Duration::from_millis(50);
+        let mut last = Instant::now();
+        loop {
+            let open = match rx.recv_timeout(tick.saturating_sub(last.elapsed())) {
+                Ok((i, Ok(c))) => {
+                    done[i] = true;
+                    total += c;
+                    if matches!(entries[i].delta, Delta::Counting { .. }) {
+                        batch.push((entries[i].node.name.clone(), c));
+                    }
+                    true
+                }
+                Ok((_, Err(e))) => {
+                    err.get_or_insert(e);
+                    true
+                }
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => true,
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => false,
+            };
+            // Once stopped, only wait for the counters to return.
+            if (!open || last.elapsed() >= tick) && !stop() {
+                let counting: Vec<_> = (0..entries.len())
+                    .filter(|&i| !done[i])
+                    .filter_map(|i| {
+                        let n = seen[i].load(Ordering::Relaxed);
+                        (n > 0).then(|| (entries[i].node.name.clone(), n))
+                    })
+                    .collect();
+                if !batch.is_empty() || !counting.is_empty() {
+                    send(Response::DiskCounts {
+                        base,
+                        folder: folder.to_path_buf(),
+                        walk: cancel.clone(),
+                        counts: std::mem::take(&mut batch),
+                        counting,
+                    });
+                }
+            }
+            if last.elapsed() >= tick {
+                last = Instant::now();
+            }
+            if !open {
+                break;
+            }
+        }
+        if let Some(e) = err {
+            return Err(e);
+        }
+        Ok((!cancel.cancelled()).then_some(total))
+    })
 }
 
 /// Reads both sides (unless one is over `limit`) and diffs them.

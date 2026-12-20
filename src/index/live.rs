@@ -5,6 +5,7 @@
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::Result;
 
@@ -21,11 +22,11 @@ impl Index {
         Ok(match (self.node_ref(snap, path)?, on_disk) {
             (NodeRef::Missing, None) => Counts::default(),
             (NodeRef::Missing, Some(_)) => Counts {
-                added: disk_items(disk, path, &|| false),
+                added: disk_items(disk, path, &|| false, &AtomicU64::new(0)),
                 ..Counts::default()
             },
             (NodeRef::Dir(t), Some(d)) if d.kind == DiskKind::Dir => {
-                self.live_tree(disk, t, path, &|| false)?
+                self.live_tree(disk, t, path, &|| false, &AtomicU64::new(0))?
             }
             (r, None) => Counts {
                 deleted: match r {
@@ -85,6 +86,7 @@ impl Index {
             let delta = match before {
                 _ if is_dir => Delta::Counting {
                     new: !before.is_some_and(Node::is_dir),
+                    seen: 0,
                 },
                 Some(b) if !b.is_dir() => {
                     if d.differs_from(b, self.mode() != Mode::Bytes) {
@@ -114,7 +116,8 @@ impl Index {
 
     /// What one row of [`Index::disk_listing`] adds to the folder's `on
     /// disk` counts; for a folder, what's under it. Walks the whole subtree,
-    /// giving up (with partial counts) once `stop` says so.
+    /// giving up (with partial counts) once `stop` says so. `seen` counts
+    /// the items read on disk, to show how far it has got.
     pub fn disk_counts(
         &self,
         disk: &dyn Disk,
@@ -122,6 +125,7 @@ impl Index {
         folder: &Path,
         e: &Entry,
         stop: &dyn Fn() -> bool,
+        seen: &AtomicU64,
     ) -> Result<Counts> {
         let path = folder.join(&e.node.name);
         let mut c = Counts::default();
@@ -129,10 +133,10 @@ impl Index {
             Delta::Added => c.added = 1,
             Delta::Changed => c.changed = 1,
             Delta::Deleted => c.deleted = self.node_items(&e.node)?,
-            Delta::Counting { new: true } => c.added = disk_items(disk, &path, stop),
-            Delta::Counting { new: false } => {
+            Delta::Counting { new: true, .. } => c.added = disk_items(disk, &path, stop, seen),
+            Delta::Counting { new: false, .. } => {
                 if let Some(t) = prev.get(&e.node.name).and_then(|b| b.subtree) {
-                    c = self.live_tree(disk, t, &path, stop)?;
+                    c = self.live_tree(disk, t, &path, stop, seen)?;
                 }
             }
             _ => {}
@@ -175,6 +179,7 @@ impl Index {
         tree: TreeId,
         path: &Path,
         stop: &dyn Fn() -> bool,
+        seen: &AtomicU64,
     ) -> Result<Counts> {
         if stop() {
             return Ok(Counts::default());
@@ -182,19 +187,20 @@ impl Index {
         let tree = self.tree(tree)?;
         let mut on_disk = disk.read_dir(path).unwrap_or_default();
         on_disk.sort_by(|a, b| a.0.cmp(&b.0));
+        seen.fetch_add(on_disk.len() as u64, Ordering::Relaxed);
         let mut c = Counts::default();
         for (name, d) in &on_disk {
             let child = path.join(name);
             match tree.get(name) {
-                None => c.added += disk_items(disk, &child, stop),
+                None => c.added += disk_items(disk, &child, stop, seen),
                 Some(n) => match (n.is_dir(), d.kind == DiskKind::Dir, n.subtree) {
-                    (true, true, Some(t)) => c += self.live_tree(disk, t, &child, stop)?,
+                    (true, true, Some(t)) => c += self.live_tree(disk, t, &child, stop, seen)?,
                     (false, false, _) => {
                         c.changed += u64::from(d.differs_from(n, self.mode() != Mode::Bytes))
                     }
                     _ => {
                         c.deleted += self.node_items(n)?;
-                        c.added += disk_items(disk, &child, stop);
+                        c.added += disk_items(disk, &child, stop, seen);
                     }
                 },
             }
@@ -237,17 +243,17 @@ fn disk_node(name: &OsStr, d: &DiskEntry) -> Node {
 }
 
 /// Items under a path on disk (an empty folder is one item).
-fn disk_items(disk: &dyn Disk, path: &Path, stop: &dyn Fn() -> bool) -> u64 {
+fn disk_items(disk: &dyn Disk, path: &Path, stop: &dyn Fn() -> bool, seen: &AtomicU64) -> u64 {
     if stop() {
         return 0;
     }
     match disk.stat(path) {
         Some(d) if d.kind == DiskKind::Dir => {
-            let n: u64 = disk
-                .read_dir(path)
-                .unwrap_or_default()
+            let children = disk.read_dir(path).unwrap_or_default();
+            seen.fetch_add(children.len() as u64, Ordering::Relaxed);
+            let n: u64 = children
                 .iter()
-                .map(|(name, _)| disk_items(disk, &path.join(name), stop))
+                .map(|(name, _)| disk_items(disk, &path.join(name), stop, seen))
                 .sum();
             n.max(1)
         }

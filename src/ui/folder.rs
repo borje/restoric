@@ -215,7 +215,7 @@ pub fn draw(app: &App, g: &mut Grid) {
         .map(|e| match &e.delta {
             Delta::Same => 0,
             Delta::Gone(_) => 4,
-            Delta::Counting { .. } => 1,
+            Delta::Counting { seen, .. } => fmt::counting(*seen).chars().count() as u16,
             Delta::Counts(c) | Delta::New(c) => counts_width(c, ""),
             _ => 1,
         })
@@ -290,8 +290,8 @@ pub fn draw(app: &App, g: &mut Grid) {
             Delta::Counts(c) | Delta::New(c) => {
                 put_counts(g, dx, y, c, "", l1 + 1);
             }
-            Delta::Counting { .. } => {
-                g.put(dx, y, "…", t.dim);
+            Delta::Counting { seen, .. } => {
+                g.put(dx, y, &fmt::counting(*seen), t.dim);
             }
             Delta::Same => {}
         }

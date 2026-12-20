@@ -704,7 +704,7 @@ impl App {
             && self.on_disk()
             && matches!(
                 e.delta,
-                Delta::Added | Delta::New(_) | Delta::Counting { new: true }
+                Delta::Added | Delta::New(_) | Delta::Counting { new: true, .. }
             )
     }
 
@@ -1653,6 +1653,7 @@ impl App {
                 folder,
                 walk,
                 counts,
+                counting,
             } => {
                 if !self.is_walk(base, &folder, &walk) {
                     return;
@@ -1664,11 +1665,19 @@ impl App {
                     return;
                 };
                 let counts: HashMap<_, _> = counts.into_iter().collect();
+                let counting: HashMap<_, _> = counting.into_iter().collect();
                 for e in Arc::make_mut(entries).iter_mut() {
-                    if let (&Delta::Counting { new }, Some(&c)) =
-                        (&e.delta, counts.get(&e.node.name))
-                    {
-                        e.delta = if new { Delta::New(c) } else { Delta::Counts(c) };
+                    let Delta::Counting { new, seen } = &mut e.delta else {
+                        continue;
+                    };
+                    if let Some(&c) = counts.get(&e.node.name) {
+                        e.delta = if *new {
+                            Delta::New(c)
+                        } else {
+                            Delta::Counts(c)
+                        };
+                    } else if let Some(&n) = counting.get(&e.node.name) {
+                        *seen = n;
                     }
                 }
                 if shown {

@@ -522,3 +522,25 @@ fn on_disk_counted_hides_anchor() {
     let row = h.app.rows()[h.app.sel];
     assert_eq!(h.app.entry(row).unwrap().node.name, "models");
 }
+
+/// A folder being counted shows how many items it has read so far.
+#[test]
+fn on_disk_counting_progress() {
+    let mut h = Harness::with(&drifted(), SRC);
+    let mut out = held_walk(&mut h);
+    let listing = out.remove(0);
+    let restoric::worker::Response::DiskListing { walk, .. } = &listing else {
+        panic!("{listing:?}");
+    };
+    let walk = walk.clone();
+    h.app.apply(listing);
+    h.app.apply(restoric::worker::Response::DiskCounts {
+        base: None,
+        folder: PathBuf::from(SRC),
+        walk,
+        counts: Vec::new(),
+        counting: vec![("models".into(), 12_345)],
+    });
+    let s = h.screen(100, 34);
+    assert!(s.contains("models/") && s.contains("…12k"), "{s}");
+}

@@ -289,8 +289,9 @@ pub fn folder_view(app: &App, g: &mut Grid, x0: u16, x1: u16, y0: u16, y1: u16) 
                 Delta::Changed => {
                     g.put(x1 - 1, y, "~", t.changed);
                 }
-                Delta::Counting { .. } => {
-                    g.put(x1 - 1, y, "…", t.dim);
+                Delta::Counting { seen, .. } => {
+                    let s = fmt::counting(*seen);
+                    g.put(x1 - s.chars().count() as u16, y, &s, t.dim);
                 }
                 Delta::Counts(cn) | Delta::New(cn) if !cn.is_empty() => {
                     let cw = counts_width(cn, "");
