@@ -89,7 +89,8 @@ pub enum Locked {
 pub struct RusticRepo {
     id: Id,
     /// Index of tree blobs plus the ids of data blobs: enough to walk trees.
-    trees: Repository<IndexedIdsStatus>,
+    /// Replaced when a snapshot made since it was loaded is read.
+    trees: Mutex<Arc<Repository<IndexedIdsStatus>>>,
     /// The full index, loaded on the first file read. It costs more memory.
     full: Mutex<Option<Arc<Repository<IndexedFullStatus>>>>,
     reopen: Reopen,
@@ -272,7 +273,7 @@ impl RusticRepo {
             .map_err(|e| err_at(&c.reopen.location, e))?;
         Ok(Self {
             id,
-            trees,
+            trees: Mutex::new(Arc::new(trees)),
             full: Mutex::new(None),
             reopen: c.reopen,
             meter: Arc::default(),
@@ -283,6 +284,32 @@ impl RusticRepo {
     /// rustic's error as ours, with the repository's password hidden.
     fn err(&self, e: impl std::fmt::Display) -> anyhow::Error {
         err_at(&self.reopen.location, e)
+    }
+
+    fn trees(&self) -> Arc<Repository<IndexedIdsStatus>> {
+        self.trees.lock().unwrap().clone()
+    }
+
+    /// Loads the index again, for a backup made since it was loaded. `stale`
+    /// is the index that missed: if another thread has already replaced it,
+    /// that one is used.
+    fn reload_index(
+        &self,
+        stale: &Arc<Repository<IndexedIdsStatus>>,
+    ) -> Result<Arc<Repository<IndexedIdsStatus>>> {
+        let mut trees = self.trees.lock().unwrap();
+        if !Arc::ptr_eq(&trees, stale) {
+            return Ok(trees.clone());
+        }
+        let r = &self.reopen;
+        let fresh = Repository::new(&r.opts, &r.backends)
+            .and_then(|repo| repo.open(&r.credentials))
+            .and_then(|repo| repo.to_indexed_ids())
+            .map_err(|e| self.err(e))?;
+        *trees = Arc::new(fresh);
+        // The full index, if loaded, is as old.
+        *self.full.lock().unwrap() = None;
+        Ok(trees.clone())
     }
 
     fn full(&self) -> Result<Arc<Repository<IndexedFullStatus>>> {
@@ -386,13 +413,21 @@ impl Repo for RusticRepo {
     }
 
     fn snapshots(&self) -> Result<Vec<SnapshotInfo>> {
-        let snaps = self.trees.get_all_snapshots().map_err(|e| self.err(e))?;
+        let snaps = self.trees().get_all_snapshots().map_err(|e| self.err(e))?;
         Ok(snaps.into_iter().map(snapshot_from).collect())
     }
 
     fn tree(&self, id: &TreeId) -> Result<Arc<Tree>> {
         let rid = rustic_core::TreeId::from(rustic_core::Id::new(id.0.0));
-        let t = self.trees.get_tree(&rid).map_err(|e| self.err(e))?;
+        let trees = self.trees();
+        let t = match trees.get_tree(&rid) {
+            // ponytail: rustic has no kind for this, only the message.
+            Err(e) if e.to_string().contains("not found in index") => {
+                self.reload_index(&trees)?.get_tree(&rid)
+            }
+            r => r,
+        }
+        .map_err(|e| self.err(e))?;
         Ok(Arc::new(Tree::from_stored(
             t.nodes.iter().map(node_from).collect(),
         )))
