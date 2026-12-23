@@ -395,6 +395,8 @@ pub struct App {
     pub deleted: HashMap<(Version, PathBuf), Arc<Vec<Entry>>>,
     /// What changed on disk since the newest snapshot, by path.
     pub live: HashMap<PathBuf, Counts>,
+    /// `on disk` listings asked for, to stop their counting.
+    walks: HashMap<(Option<SnapshotId>, PathBuf), Cancel>,
     /// File contents from the repository, by content.
     pub files: HashMap<Fp, Arc<FileBytes>>,
     /// File contents on disk (`None`: missing or not a file).
@@ -548,6 +550,7 @@ impl App {
             listings: HashMap::new(),
             deleted: HashMap::new(),
             live: HashMap::new(),
+            walks: HashMap::new(),
             files: HashMap::new(),
             disk_files: HashMap::new(),
             disk_stats: HashMap::new(),
@@ -697,7 +700,12 @@ impl App {
     /// Hidden by `zn`: a file or folder not in the newest snapshot, on the
     /// on disk version.
     fn hidden_new(&self, e: &Entry) -> bool {
-        self.hide_new && self.on_disk() && matches!(e.delta, Delta::Added | Delta::New(_))
+        self.hide_new
+            && self.on_disk()
+            && matches!(
+                e.delta,
+                Delta::Added | Delta::New(_) | Delta::Counting { new: true, .. }
+            )
     }
 
     /// Hidden by `zc`: unchanged since the snapshot before (or, on disk,
@@ -951,13 +959,23 @@ impl App {
         if self.listing_at(Version::Disk, folder).is_some() {
             return;
         }
+        let pending = Pending::Listing(Version::Disk, self.base, folder.to_path_buf());
+        if self.pending.contains(&pending) {
+            return;
+        }
         let set = self.set_for(folder);
+        let cancel = Cancel::default();
+        let key = (self.base, folder.to_path_buf());
+        if let Some(old) = self.walks.insert(key, cancel.clone()) {
+            old.cancel();
+        }
         self.request(
-            Pending::Listing(Version::Disk, self.base, folder.to_path_buf()),
+            pending,
             Request::DiskListing {
                 set,
                 folder: folder.to_path_buf(),
                 base: self.base_info(),
+                cancel,
             },
         );
     }
@@ -1518,7 +1536,42 @@ impl App {
         self.pending.retain(|p| p.kept(&folder));
         // Item tracks that were skipped are asked for again.
         self.tracks.retain(|p, t| t.loaded() || *p == folder);
+        self.stop_walks();
         self.ensure();
+    }
+
+    /// Answers from the walk counting this listing now.
+    fn is_walk(&self, base: Option<SnapshotId>, folder: &Path, walk: &Cancel) -> bool {
+        self.walks
+            .get(&(base, folder.to_path_buf()))
+            .is_some_and(|w| w.same(walk))
+    }
+
+    /// Stops counting in folders no longer on screen. A listing left
+    /// half-counted is forgotten, so it's read again when next shown.
+    fn stop_walks(&mut self) {
+        let selected = self.selected_path();
+        let (on_disk, base, folder) = (self.on_disk(), self.base, &self.folder);
+        let (listings, pending) = (&mut self.listings, &mut self.pending);
+        self.walks.retain(|(b, p), cancel| {
+            let keep = on_disk && *b == base && (p == folder || selected.as_ref() == Some(p));
+            if !keep {
+                cancel.cancel();
+                // Its `on disk` counts won't come now.
+                if b.is_none() {
+                    pending.remove(&Pending::Live(p.clone()));
+                }
+                let key = (Version::Disk, *b, p.clone());
+                if let Some(Some(entries)) = listings.get(&key)
+                    && entries
+                        .iter()
+                        .any(|e| matches!(e.delta, Delta::Counting { .. }))
+                {
+                    listings.remove(&key);
+                }
+            }
+            keep
+        });
     }
 
     pub fn apply(&mut self, r: Response) {
@@ -1574,6 +1627,76 @@ impl App {
                 self.listings.insert((at, base, folder), entries);
                 self.restore_selection();
                 self.ensure();
+            }
+            Response::DiskListing {
+                base,
+                folder,
+                entries,
+                walk,
+            } => {
+                if !self.is_walk(base, &folder, &walk) {
+                    return;
+                }
+                // The folder's counts are still on the way (`want_live`).
+                if base.is_none() && !self.live.contains_key(&folder) {
+                    self.pending.insert(Pending::Live(folder.clone()));
+                }
+                self.apply(Response::Listing {
+                    at: Version::Disk,
+                    base,
+                    folder,
+                    entries,
+                });
+            }
+            Response::DiskCounts {
+                base,
+                folder,
+                walk,
+                counts,
+                counting,
+            } => {
+                if !self.is_walk(base, &folder, &walk) {
+                    return;
+                }
+                let anchor = self.visual_anchor();
+                let shown = base == self.base && folder == self.folder;
+                let key = (Version::Disk, base, folder);
+                let Some(Some(entries)) = self.listings.get_mut(&key) else {
+                    return;
+                };
+                let counts: HashMap<_, _> = counts.into_iter().collect();
+                let counting: HashMap<_, _> = counting.into_iter().collect();
+                for e in Arc::make_mut(entries).iter_mut() {
+                    let Delta::Counting { new, seen } = &mut e.delta else {
+                        continue;
+                    };
+                    if let Some(&c) = counts.get(&e.node.name) {
+                        e.delta = if *new {
+                            Delta::New(c)
+                        } else {
+                            Delta::Counts(c)
+                        };
+                    } else if let Some(&n) = counting.get(&e.node.name) {
+                        *seen = n;
+                    }
+                }
+                if shown {
+                    // `zc` hides folders found unchanged.
+                    self.keep_rows(anchor);
+                    self.select(self.sel);
+                }
+                self.ensure();
+            }
+            Response::DiskFailed { base, folder, walk } => {
+                if !self.is_walk(base, &folder, &walk) {
+                    return;
+                }
+                // Read again on the next move, as when the listing fails.
+                self.walks.remove(&(base, folder.clone()));
+                self.listings.remove(&(Version::Disk, base, folder.clone()));
+                self.pending.remove(&Pending::Live(folder.clone()));
+                self.pending
+                    .insert(Pending::Listing(Version::Disk, base, folder));
             }
             Response::DeletedEarlier {
                 at,
@@ -1820,6 +1943,11 @@ impl App {
     /// visual anchor on their entries. Visual mode ends if its anchor is
     /// hidden.
     fn rows_changed(&mut self, anchor: Option<OsString>) {
+        self.keep_rows(anchor);
+        self.moved_on();
+    }
+
+    fn keep_rows(&mut self, anchor: Option<OsString>) {
         self.restore_selection();
         if self.visual.is_some() {
             let rows = self.rows();
@@ -1828,7 +1956,6 @@ impl App {
                     .position(|r| self.entry(*r).is_some_and(|e| e.node.name == name))
             });
         }
-        self.moved_on();
     }
 
     fn restore_selection(&mut self) {

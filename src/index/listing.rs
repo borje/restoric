@@ -27,6 +27,9 @@ pub enum Delta {
     New(Counts),
     /// Deleted before the snapshot before; the last snapshot that had it.
     Gone(usize),
+    /// On disk, a folder whose counts aren't known yet; `new` when the
+    /// newest snapshot doesn't have it; `seen`, the items read so far.
+    Counting { new: bool, seen: u64 },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

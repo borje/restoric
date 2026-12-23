@@ -5,9 +5,11 @@
 //! the generation, and requests about what was on screen that haven't
 //! started yet are skipped. [`handle`] does the work; tests call it directly.
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
 
@@ -16,6 +18,7 @@ use crate::disk::Disk;
 use crate::index::find::Found;
 use crate::index::fingerprint::{self, Fp};
 use crate::index::folder::{Counts, Size};
+use crate::index::listing::Delta;
 use crate::index::listing::Entry;
 use crate::index::timeline::ChangePoint;
 use crate::index::versions::Run;
@@ -63,13 +66,16 @@ pub enum Request {
         folder: PathBuf,
     },
     /// The folder's entries on disk against the newest snapshot in `set`
-    /// (the `on disk` version), with its `on disk` counts.
+    /// (the `on disk` version): the rows at once, then each folder's
+    /// counts, then the folder's `on disk` counts.
     DiskListing {
         set: Arc<Vec<SnapshotInfo>>,
         folder: PathBuf,
         /// Against this snapshot instead (`b`); its counts aren't the
         /// folder's `on disk` counts then, and aren't sent.
         base: Option<SnapshotInfo>,
+        /// Set when the folder is left: stop counting.
+        cancel: Cancel,
     },
     /// Items deleted from the folder before the newest snapshot that
     /// aren't on disk either: the `gone` rows of the `on disk` version.
@@ -160,7 +166,7 @@ pub enum Request {
 }
 
 /// Stops a long request: `:find` when the user leaves it, a restore when
-/// the user stops it.
+/// the user stops it, counting on disk when the folder is left.
 #[derive(Clone, Debug, Default)]
 pub struct Cancel(Arc<AtomicBool>);
 
@@ -171,6 +177,11 @@ impl Cancel {
 
     pub fn cancelled(&self) -> bool {
         self.0.load(Ordering::Relaxed)
+    }
+
+    /// The same request's `Cancel`.
+    pub fn same(&self, other: &Cancel) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
     }
 }
 
@@ -233,6 +244,29 @@ pub enum Response {
         folder: PathBuf,
         /// `None` when the folder doesn't exist in that version.
         entries: Option<Arc<Vec<Entry>>>,
+    },
+    /// An `on disk` listing, its folders still `Counting`. `walk` is the
+    /// request's `cancel`: answers from a walk no longer wanted are dropped.
+    DiskListing {
+        base: Option<SnapshotId>,
+        folder: PathBuf,
+        entries: Option<Arc<Vec<Entry>>>,
+        walk: Cancel,
+    },
+    /// What's under some folders of an `on disk` listing, by name.
+    DiskCounts {
+        base: Option<SnapshotId>,
+        folder: PathBuf,
+        walk: Cancel,
+        counts: Vec<(OsString, Counts)>,
+        /// Items read so far under folders still being counted.
+        counting: Vec<(OsString, u64)>,
+    },
+    /// Counting an `on disk` listing failed; an `Error` follows.
+    DiskFailed {
+        base: Option<SnapshotId>,
+        folder: PathBuf,
+        walk: Cancel,
     },
     DeletedEarlier {
         at: Version,
@@ -381,39 +415,51 @@ pub fn handle(ctx: &Ctx, req: Request, send: &mut dyn FnMut(Response)) {
                     entries: Arc::new(entries),
                 });
             }
-            Request::DiskListing { set, folder, base } => {
+            Request::DiskListing {
+                set,
+                folder,
+                base,
+                cancel,
+            } => {
                 let disk = ctx.disk.as_ref();
                 let against = base.as_ref().or(set.last());
-                if base.is_some() {
-                    let entries = index.disk_listing(disk, against, &folder)?;
-                    send(Response::Listing {
-                        at: Version::Disk,
-                        base: base.map(|b| b.id),
-                        folder,
-                        entries: entries.map(|(e, _)| Arc::new(e)),
-                    });
+                let id = base.as_ref().map(|b| b.id);
+                let listed = index.disk_listing(disk, against, &folder)?;
+                if cancel.cancelled() {
                     return Ok(());
                 }
-                let (entries, counts) = match index.disk_listing(disk, against, &folder)? {
-                    Some((e, c)) => (Some(Arc::new(e)), c),
-                    None => (
-                        None,
-                        match set.last() {
-                            Some(s) => index.live(disk, s, &folder)?,
-                            None => Counts::default(),
-                        },
-                    ),
+                send(Response::DiskListing {
+                    base: id,
+                    folder: folder.clone(),
+                    entries: listed.as_ref().map(|(e, _)| Arc::new(e.clone())),
+                    walk: cancel.clone(),
+                });
+                let total = match listed {
+                    Some((entries, prev)) => {
+                        match count_rows(ctx, &prev, &folder, &entries, id, &cancel, send) {
+                            Ok(Some(total)) => total,
+                            Ok(None) => return Ok(()),
+                            Err(err) => {
+                                send(Response::DiskFailed {
+                                    base: id,
+                                    folder,
+                                    walk: cancel,
+                                });
+                                return Err(err);
+                            }
+                        }
+                    }
+                    None => match set.last() {
+                        Some(s) if base.is_none() => index.live(disk, s, &folder)?,
+                        _ => Counts::default(),
+                    },
                 };
-                send(Response::Live {
-                    path: folder.clone(),
-                    counts,
-                });
-                send(Response::Listing {
-                    at: Version::Disk,
-                    base: None,
-                    folder,
-                    entries,
-                });
+                if base.is_none() {
+                    send(Response::Live {
+                        path: folder,
+                        counts: total,
+                    });
+                }
             }
             Request::DiskDeletedEarlier { set, folder } => {
                 let gone = index.disk_deleted_earlier(ctx.disk.as_ref(), &set, &folder)?;
@@ -634,6 +680,109 @@ pub fn handle(ctx: &Ctx, req: Request, send: &mut dyn FnMut(Response)) {
         tracing::warn!("worker: {e:#}");
         send(Response::Error(format!("{e:#}")));
     }
+}
+
+/// Folders of a listing counted at once.
+const COUNTERS: usize = 4;
+
+/// Counts the rows of an `on disk` listing, a few at a time so one big
+/// folder doesn't hold up the rest. About every 50ms it sends the rows
+/// counted since (only `Counting` ones) and how far the others have got.
+/// `None` when stopped.
+fn count_rows(
+    ctx: &Ctx,
+    prev: &crate::repo::Tree,
+    folder: &std::path::Path,
+    entries: &[Entry],
+    base: Option<SnapshotId>,
+    cancel: &Cancel,
+    send: &mut dyn FnMut(Response),
+) -> anyhow::Result<Option<Counts>> {
+    let failed = AtomicBool::new(false);
+    let stop = || cancel.cancelled() || failed.load(Ordering::Relaxed);
+    let next = AtomicUsize::new(0);
+    let seen: Vec<AtomicU64> = entries.iter().map(|_| AtomicU64::new(0)).collect();
+    let (tx, rx) = crossbeam_channel::unbounded();
+    std::thread::scope(|s| {
+        for _ in 0..COUNTERS.min(entries.len()) {
+            let tx = tx.clone();
+            let (next, seen, stop, failed) = (&next, &seen, &stop, &failed);
+            s.spawn(move || {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= entries.len() || stop() {
+                        return;
+                    }
+                    let r = ctx.index.disk_counts(
+                        ctx.disk.as_ref(),
+                        prev,
+                        folder,
+                        &entries[i],
+                        stop,
+                        &seen[i],
+                    );
+                    if r.is_err() {
+                        failed.store(true, Ordering::Relaxed);
+                    }
+                    let _ = tx.send((i, r));
+                }
+            });
+        }
+        drop(tx);
+        let mut total = Counts::default();
+        let mut done = vec![false; entries.len()];
+        let mut batch = Vec::new();
+        let mut err = None;
+        let tick = Duration::from_millis(50);
+        let mut last = Instant::now();
+        loop {
+            let open = match rx.recv_timeout(tick.saturating_sub(last.elapsed())) {
+                Ok((i, Ok(c))) => {
+                    done[i] = true;
+                    total += c;
+                    if matches!(entries[i].delta, Delta::Counting { .. }) {
+                        batch.push((entries[i].node.name.clone(), c));
+                    }
+                    true
+                }
+                Ok((_, Err(e))) => {
+                    err.get_or_insert(e);
+                    true
+                }
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => true,
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => false,
+            };
+            // Once stopped, only wait for the counters to return.
+            if (!open || last.elapsed() >= tick) && !stop() {
+                let counting: Vec<_> = (0..entries.len())
+                    .filter(|&i| !done[i])
+                    .filter_map(|i| {
+                        let n = seen[i].load(Ordering::Relaxed);
+                        (n > 0).then(|| (entries[i].node.name.clone(), n))
+                    })
+                    .collect();
+                if !batch.is_empty() || !counting.is_empty() {
+                    send(Response::DiskCounts {
+                        base,
+                        folder: folder.to_path_buf(),
+                        walk: cancel.clone(),
+                        counts: std::mem::take(&mut batch),
+                        counting,
+                    });
+                }
+            }
+            if last.elapsed() >= tick {
+                last = Instant::now();
+            }
+            if !open {
+                break;
+            }
+        }
+        if let Some(e) = err {
+            return Err(e);
+        }
+        Ok((!cancel.cancelled()).then_some(total))
+    })
 }
 
 /// Reads both sides (unless one is over `limit`) and diffs them.

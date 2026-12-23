@@ -5,6 +5,7 @@
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::Result;
 
@@ -21,11 +22,11 @@ impl Index {
         Ok(match (self.node_ref(snap, path)?, on_disk) {
             (NodeRef::Missing, None) => Counts::default(),
             (NodeRef::Missing, Some(_)) => Counts {
-                added: disk_items(disk, path),
+                added: disk_items(disk, path, &|| false, &AtomicU64::new(0)),
                 ..Counts::default()
             },
             (NodeRef::Dir(t), Some(d)) if d.kind == DiskKind::Dir => {
-                self.live_tree(disk, t, path)?
+                self.live_tree(disk, t, path, &|| false, &AtomicU64::new(0))?
             }
             (r, None) => Counts {
                 deleted: match r {
@@ -51,15 +52,16 @@ impl Index {
     }
 
     /// The folder's entries on disk, compared with its tree in `newest`:
-    /// the `on disk` version, whose version before is the
-    /// newest snapshot. With them, the folder's `on disk` counts from the
-    /// same walk. `None` when the folder isn't a readable folder on disk.
+    /// the `on disk` version, whose version before is the newest snapshot.
+    /// Reads only this folder: folders are [`Delta::Counting`] until
+    /// [`Index::disk_counts`]. With them, the folder's tree in `newest`.
+    /// `None` when the folder isn't a readable folder on disk.
     pub fn disk_listing(
         &self,
         disk: &dyn Disk,
         newest: Option<&SnapshotInfo>,
         folder: &Path,
-    ) -> Result<Option<(Vec<Entry>, Counts)>> {
+    ) -> Result<Option<(Vec<Entry>, Arc<Tree>)>> {
         let Some(mut on_disk) = disk.read_dir(folder) else {
             return Ok(None);
         };
@@ -69,55 +71,31 @@ impl Index {
             _ => Arc::new(Tree::default()),
         };
         let mut out = Vec::with_capacity(on_disk.len());
-        let mut total = Counts::default();
         // What's in the snapshot but not on disk, or replaced by the other
         // kind of entry: `−` rows, restorable from the newest snapshot.
-        let deleted = |b: &Node, out: &mut Vec<Entry>, total: &mut Counts| -> Result<()> {
-            total.deleted += self.node_items(b)?;
-            out.push(Entry {
-                node: b.clone(),
-                delta: Delta::Deleted,
-            });
-            Ok(())
+        let deleted = |b: &Node| Entry {
+            node: b.clone(),
+            delta: Delta::Deleted,
         };
         for (name, d) in &on_disk {
-            let child = folder.join(name);
             let before = prev.get(name);
-            let delta = match (before, d.kind == DiskKind::Dir) {
-                (Some(b), true) if b.is_dir() => {
-                    let c = match b.subtree {
-                        Some(t) => self.live_tree(disk, t, &child)?,
-                        None => Counts::default(),
-                    };
-                    total += c;
-                    Delta::Counts(c)
-                }
-                (b, true) => {
-                    // New, or a file that became a folder.
-                    if let Some(b) = b {
-                        deleted(b, &mut out, &mut total)?;
+            let is_dir = d.kind == DiskKind::Dir;
+            if let Some(b) = before.filter(|b| b.is_dir() != is_dir) {
+                out.push(deleted(b));
+            }
+            let delta = match before {
+                _ if is_dir => Delta::Counting {
+                    new: !before.is_some_and(Node::is_dir),
+                    seen: 0,
+                },
+                Some(b) if !b.is_dir() => {
+                    if d.differs_from(b, self.mode() != Mode::Bytes) {
+                        Delta::Changed
+                    } else {
+                        Delta::Same
                     }
-                    let c = Counts {
-                        added: disk_items(disk, &child),
-                        ..Counts::default()
-                    };
-                    total += c;
-                    Delta::New(c)
                 }
-                (None, false) => {
-                    total.added += 1;
-                    Delta::Added
-                }
-                (Some(b), false) if b.is_dir() => {
-                    deleted(b, &mut out, &mut total)?;
-                    total.added += 1;
-                    Delta::Added
-                }
-                (Some(b), false) if d.differs_from(b, self.mode() != Mode::Bytes) => {
-                    total.changed += 1;
-                    Delta::Changed
-                }
-                (Some(_), false) => Delta::Same,
+                _ => Delta::Added,
             };
             out.push(Entry {
                 node: disk_node(name, d),
@@ -129,11 +107,41 @@ impl Index {
                 .binary_search_by(|(name, _)| name.cmp(&b.name))
                 .is_err()
             {
-                deleted(b, &mut out, &mut total)?;
+                out.push(deleted(b));
             }
         }
         listing::sort(&mut out);
-        Ok(Some((out, total)))
+        Ok(Some((out, prev)))
+    }
+
+    /// What one row of [`Index::disk_listing`] adds to the folder's `on
+    /// disk` counts; for a folder, what's under it. Walks the whole subtree,
+    /// giving up (with partial counts) once `stop` says so. `seen` counts
+    /// the items read on disk, to show how far it has got.
+    pub fn disk_counts(
+        &self,
+        disk: &dyn Disk,
+        prev: &Tree,
+        folder: &Path,
+        e: &Entry,
+        stop: &dyn Fn() -> bool,
+        seen: &AtomicU64,
+    ) -> Result<Counts> {
+        let path = folder.join(&e.node.name);
+        let mut c = Counts::default();
+        match e.delta {
+            Delta::Added => c.added = 1,
+            Delta::Changed => c.changed = 1,
+            Delta::Deleted => c.deleted = self.node_items(&e.node)?,
+            Delta::Counting { new: true, .. } => c.added = disk_items(disk, &path, stop, seen),
+            Delta::Counting { new: false, .. } => {
+                if let Some(t) = prev.get(&e.node.name).and_then(|b| b.subtree) {
+                    c = self.live_tree(disk, t, &path, stop, seen)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(c)
     }
 
     /// Items deleted from `folder` before the newest snapshot of `set`
@@ -165,23 +173,34 @@ impl Index {
         })
     }
 
-    fn live_tree(&self, disk: &dyn Disk, tree: TreeId, path: &Path) -> Result<Counts> {
+    fn live_tree(
+        &self,
+        disk: &dyn Disk,
+        tree: TreeId,
+        path: &Path,
+        stop: &dyn Fn() -> bool,
+        seen: &AtomicU64,
+    ) -> Result<Counts> {
+        if stop() {
+            return Ok(Counts::default());
+        }
         let tree = self.tree(tree)?;
         let mut on_disk = disk.read_dir(path).unwrap_or_default();
         on_disk.sort_by(|a, b| a.0.cmp(&b.0));
+        seen.fetch_add(on_disk.len() as u64, Ordering::Relaxed);
         let mut c = Counts::default();
         for (name, d) in &on_disk {
             let child = path.join(name);
             match tree.get(name) {
-                None => c.added += disk_items(disk, &child),
+                None => c.added += disk_items(disk, &child, stop, seen),
                 Some(n) => match (n.is_dir(), d.kind == DiskKind::Dir, n.subtree) {
-                    (true, true, Some(t)) => c += self.live_tree(disk, t, &child)?,
+                    (true, true, Some(t)) => c += self.live_tree(disk, t, &child, stop, seen)?,
                     (false, false, _) => {
                         c.changed += u64::from(d.differs_from(n, self.mode() != Mode::Bytes))
                     }
                     _ => {
                         c.deleted += self.node_items(n)?;
-                        c.added += disk_items(disk, &child);
+                        c.added += disk_items(disk, &child, stop, seen);
                     }
                 },
             }
@@ -224,14 +243,17 @@ fn disk_node(name: &OsStr, d: &DiskEntry) -> Node {
 }
 
 /// Items under a path on disk (an empty folder is one item).
-fn disk_items(disk: &dyn Disk, path: &Path) -> u64 {
+fn disk_items(disk: &dyn Disk, path: &Path, stop: &dyn Fn() -> bool, seen: &AtomicU64) -> u64 {
+    if stop() {
+        return 0;
+    }
     match disk.stat(path) {
         Some(d) if d.kind == DiskKind::Dir => {
-            let n: u64 = disk
-                .read_dir(path)
-                .unwrap_or_default()
+            let children = disk.read_dir(path).unwrap_or_default();
+            seen.fetch_add(children.len() as u64, Ordering::Relaxed);
+            let n: u64 = children
                 .iter()
-                .map(|(name, _)| disk_items(disk, &path.join(name)))
+                .map(|(name, _)| disk_items(disk, &path.join(name), stop, seen))
                 .sum();
             n.max(1)
         }

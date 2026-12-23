@@ -53,6 +53,19 @@ pub fn size(n: u64) -> String {
     }
 }
 
+/// A folder still being counted, with the items read so far: `…`,
+/// `…740`, `…3.2k`, `…68k`, `…1.2M`.
+pub fn counting(seen: u64) -> String {
+    let f = seen as f64;
+    match seen {
+        0 => "…".into(),
+        1..1_000 => format!("…{seen}"),
+        1_000..10_000 => format!("…{:.1}k", f / 1e3),
+        10_000..1_000_000 => format!("…{}k", seen / 1_000),
+        _ => format!("…{:.1}M", f / 1e6),
+    }
+}
+
 /// The path with the home folder as `~`.
 pub fn path(p: &Path, home: Option<&Path>) -> String {
     if let Some(h) = home
